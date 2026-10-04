@@ -106,13 +106,6 @@ func main() {
 		)
 	}
 
-	/*
-		SHM is the authoritative acknowledged-write layer.
-
-		NTFS also reads through this object, so MFT parsing sees bytes
-		which FUSE has already acknowledged even if the physical writer
-		has not reached them yet.
-	*/
 	shm, err := NewSHMDisk(
 		imgFile,
 		size,
@@ -125,10 +118,8 @@ func main() {
 	}
 
 	/*
-		NTFS has no worker goroutine of its own.
-
-		The Reconciler owns all mutable NTFS state and is the only
-		goroutine which calls ObserveMFTWrite().
+		NTFS reads through SHM, so acknowledged writes are visible
+		to the NTFS parser before physical persistence.
 	*/
 	ntfs, err := NewNTFS(
 		part,
@@ -162,14 +153,13 @@ func main() {
 	reconciler := NewReconciler(
 		pipeline.Observed(),
 		ntfs,
-		pipeline,
+		shm,
 	)
 
 	if err := os.MkdirAll(
 		*mountPoint,
 		0o755,
 	); err != nil {
-
 		_ = shm.Close()
 
 		log.Fatalf(
@@ -208,7 +198,7 @@ func main() {
 	)
 
 	/*
-		Start the workers only after FUSE mounted successfully.
+		Start workers only after FUSE mounted successfully.
 	*/
 	writer.Start()
 	sniffer.Start()
@@ -230,12 +220,9 @@ func main() {
 		}
 
 		pipeline.CloseWrites()
-
+		pipeline.Wait()
 		sniffer.Wait()
 		reconciler.Wait()
-
-		pipeline.ClosePunches()
-		pipeline.Wait()
 		writer.Wait()
 
 		_ = shm.Close()
@@ -264,7 +251,6 @@ func main() {
 		)
 
 		if err := gadget.Setup(); err != nil {
-
 			shutdown(
 				server,
 				gadget,
@@ -340,10 +326,6 @@ func shutdown(
 
 	/*
 		2. Stop accepting new FUSE requests.
-
-		Unmount first. After it returns, Write() cannot begin another
-		request, which makes it safe for CloseWrites() to wait for the
-		rare fallback senders.
 	*/
 	if err := server.Unmount(); err != nil {
 		log.Printf(
@@ -353,52 +335,55 @@ func shutdown(
 	}
 
 	/*
-		3. Close the FUSE write input after all already-accepted
-		   fallback sends have reached the pipeline.
+		3. Close the FUSE write input.
+
+		This also waits for any fallback SubmitWrite() goroutines
+		to finish entering the pipeline.
 	*/
 	pipeline.CloseWrites()
 
 	/*
-		4. Wait until the sniffer has observed every accepted write.
-	*/
-	sniffer.Wait()
+		4. Drain the entire pipeline.
 
-	/*
-		5. The reconciler now has the complete observation stream.
+		This causes:
+		    writes
+		        -> sniffer
+		        -> observed
+		        -> writer
 
-		Waiting here ensures every MFT-triggered punch has been
-		submitted before the punch source is closed.
-	*/
-	reconciler.Wait()
-
-	/*
-		6. No more punch requests can be generated.
-	*/
-	pipeline.ClosePunches()
-
-	/*
-		7. Let the dispatcher finish and close the writer input.
+		to finish, and then closes writer input.
 	*/
 	pipeline.Wait()
 
 	/*
-		8. Drain the physical writer.
+		5. The sniffer has necessarily finished by now.
+	*/
+	sniffer.Wait()
+
+	/*
+		6. All observed writes have now been delivered, so the
+		reconciler can finish its final NTFS/SHM reconciliation.
+	*/
+	reconciler.Wait()
+
+	/*
+		7. Drain the physical writer.
 	*/
 	writer.Wait()
 
 	/*
-		9. Final backing-file flush.
+		8. Final backing-file flush.
 	*/
 	_ = osSyncBacking(writer)
 
 	/*
-		10. Stop HTTP after no more TS will be generated.
+		9. Stop HTTP after no more TS will be generated.
 	*/
 	ctx,
 		cancel := context.WithTimeout(
-		context.Background(),
-		2*time.Second,
-	)
+			context.Background(),
+			2*time.Second,
+		)
 
 	_ = httpServer.Shutdown(ctx)
 
@@ -407,7 +392,7 @@ func shutdown(
 	hub.Close()
 
 	/*
-		11. Only now is it safe to destroy the SHM overlay.
+		10. Only now is it safe to destroy the SHM overlay.
 	*/
 	if err := shm.Close(); err != nil {
 		log.Printf(

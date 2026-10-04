@@ -5,12 +5,6 @@ type ByteRange struct {
 	End   uint64
 }
 
-type CaptureRange struct {
-	Seq   uint64
-	Start uint64
-	End   uint64
-}
-
 type WriteEvent struct {
 	Seq uint64
 
@@ -32,22 +26,15 @@ type WriteEvent struct {
 }
 
 type ObservedWrite struct {
-	Event WriteEvent
-
+	Event  WriteEvent
 	MPEGTS bool
-
-	Captures []CaptureRange
 }
 
-type PunchRequest struct {
-	/*
-		The capture which caused this punch.
-
-		The writer uses this to prevent a newer physical write
-		from being destroyed by a delayed punch.
-	*/
-	CaptureSeq uint64
+type PendingTSWrite struct {
+	Seq uint64
 
 	Start uint64
 	End   uint64
+
+	Staged ShmExtent
 }

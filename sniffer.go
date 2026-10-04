@@ -67,20 +67,9 @@ func (s *Sniffer) run() {
 			ev.Data,
 		)
 
-		var captures []CaptureRange
-
 		for _, chunk := range chunks {
 			s.hub.Broadcast(
 				chunk.Data,
-			)
-
-			captures = append(
-				captures,
-				CaptureRange{
-					Seq:   ev.Seq,
-					Start: chunk.Start,
-					End:   chunk.End,
-				},
 			)
 
 			if verbLog {
@@ -96,8 +85,6 @@ func (s *Sniffer) run() {
 		s.out <- ObservedWrite{
 			Event:  ev,
 			MPEGTS: isMPEGTS,
-
-			Captures: captures,
 		}
 	}
 }

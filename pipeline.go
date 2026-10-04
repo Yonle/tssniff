@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"log"
 	"sync"
 	"sync/atomic"
@@ -9,7 +10,6 @@ import (
 
 const (
 	pipelineWriteDepth   = 2048
-	pipelinePunchDepth   = 8192
 	pipelineBarrierDepth = 8
 )
 
@@ -20,8 +20,6 @@ type barrierRequest struct {
 
 type WritePipeline struct {
 	writes chan WriteEvent
-
-	punches chan PunchRequest
 
 	barriers chan barrierRequest
 
@@ -50,11 +48,6 @@ func NewWritePipeline(
 			pipelineWriteDepth,
 		),
 
-		punches: make(
-			chan PunchRequest,
-			pipelinePunchDepth,
-		),
-
 		barriers: make(
 			chan barrierRequest,
 			pipelineBarrierDepth,
@@ -72,16 +65,9 @@ func NewWritePipeline(
 }
 
 func (p *WritePipeline) Start() {
-	/*
-		One goroutine owns normal write/barrier dispatch.
-
-		Another goroutine forwards punches separately so a blocked
-		punch can never block normal write dispatch.
-	*/
-	p.wg.Add(2)
+	p.wg.Add(1)
 
 	go p.run()
-	go p.runPunches()
 }
 
 func (p *WritePipeline) Observed() <-chan ObservedWrite {
@@ -95,11 +81,6 @@ func (p *WritePipeline) SubmitWrite(
 		return syscall.EIO
 	}
 
-	/*
-		Fast path.
-
-		This is what virtually every normal Write() uses.
-	*/
 	select {
 	case p.writes <- ev:
 		return nil
@@ -108,7 +89,7 @@ func (p *WritePipeline) SubmitWrite(
 	}
 
 	/*
-		The FUSE Write() MUST NOT wait for the sniffer/writer pipeline.
+		The FUSE Write() MUST NOT wait for the pipeline.
 
 		Move the blocking send to another goroutine.
 	*/
@@ -121,34 +102,6 @@ func (p *WritePipeline) SubmitWrite(
 	}()
 
 	return nil
-}
-
-func (p *WritePipeline) SubmitPunch(
-	req PunchRequest,
-) bool {
-	/*
-		Punches must never block the reconciler.
-
-		If the bounded queue is full, leave the capture in the
-		reconciler's journal and let a later reconciliation attempt
-		submit it again.
-	*/
-	select {
-	case p.punches <- req:
-		return true
-
-	default:
-		if verbLog {
-			log.Printf(
-				"punch queue full, deferred captureSeq=%d phys=[%d,%d)",
-				req.CaptureSeq,
-				req.Start,
-				req.End,
-			)
-		}
-
-		return false
-	}
 }
 
 func (p *WritePipeline) Sync(
@@ -171,18 +124,13 @@ func (p *WritePipeline) Sync(
 
 func (p *WritePipeline) CloseWrites() {
 	/*
-		Call only after FUSE has been unmounted, so no new Write()
-		can enter this pipeline.
+		Call only after FUSE has been unmounted.
 	*/
 	p.closing.Store(true)
 
 	p.submitWG.Wait()
 
 	close(p.writes)
-}
-
-func (p *WritePipeline) ClosePunches() {
-	close(p.punches)
 }
 
 func (p *WritePipeline) Wait() {
@@ -197,28 +145,26 @@ func (p *WritePipeline) run() {
 		map[uint64]WriteEvent,
 	)
 
+	pendingBarriers := make(
+		[]barrierRequest,
+		0,
+		pipelineBarrierDepth,
+	)
+
 	var nextSeq uint64 = 1
-	var dispatchedSeq uint64
+	var classifiedSeq uint64
 
 	writesOpen := true
-	snifferClosed := false
+	snifferOutputOpen := true
+	snifferInputClosed := false
 
 	/*
-		dispatchWrite is the ONLY place that forwards a write to the
-		writer and sniffer.
-
-		Therefore they observe exactly the same sequence.
+		Send all consecutive writes to the sniffer.
 	*/
 	dispatchWrite := func(ev WriteEvent) {
 		p.sniffer.Input() <- ev
-
-		dispatchedSeq = ev.Seq
 	}
 
-	/*
-		Accept an arbitrary-arrival WriteEvent and release all
-		consecutive sequence numbers that are now available.
-	*/
 	acceptWrite := func(ev WriteEvent) {
 		if ev.Seq < nextSeq {
 			return
@@ -235,7 +181,6 @@ func (p *WritePipeline) run() {
 			nextSeq++
 
 			next, ok := pending[nextSeq]
-
 			if !ok {
 				return
 			}
@@ -250,51 +195,54 @@ func (p *WritePipeline) run() {
 	}
 
 	/*
-		Barrier handling.
-
-		By definition, the sniffer cannot have observed TargetSeq
-		until the dispatcher already dispatched it. But Flush/Fsync
-		may race with fallback write delivery, so explicitly drain
-		until the target has been dispatched.
+		Submit barriers once every write up to their target sequence
+		has been classified and forwarded to Writer.
 	*/
-	handleBarrier := func(req barrierRequest) {
-		for dispatchedSeq <
-			req.TargetSeq {
+	flushBarriers := func() {
+		for i := 0; i < len(pendingBarriers); {
+			req := pendingBarriers[i]
 
-			if !writesOpen {
-				break
+			if classifiedSeq < req.TargetSeq {
+				i++
+				continue
 			}
 
-			ev, ok := <-p.writes
+			p.writer.SubmitBarrier(
+				req.Done,
+			)
 
-			if !ok {
-				writesOpen = false
-				break
-			}
+			copy(
+				pendingBarriers[i:],
+				pendingBarriers[i+1:],
+			)
 
-			acceptWrite(ev)
+			pendingBarriers =
+				pendingBarriers[:len(pendingBarriers)-1]
 		}
-
-		p.writer.SubmitBarrier(
-			req.Done,
-		)
 	}
 
-	for writesOpen {
+	for writesOpen ||
+		snifferOutputOpen {
+
+		/*
+			Once FUSE writes are closed, close the sniffer input.
+			The sniffer will then drain all dispatched writes and
+			close its output.
+		*/
+		if !writesOpen &&
+			!snifferInputClosed {
+
+			close(
+				p.sniffer.Input(),
+			)
+
+			snifferInputClosed = true
+		}
+
 		select {
 		case ev, ok := <-p.writes:
-
 			if !ok {
 				writesOpen = false
-
-				if !snifferClosed {
-					close(
-						p.sniffer.Input(),
-					)
-
-					snifferClosed = true
-				}
-
 				continue
 			}
 
@@ -302,32 +250,34 @@ func (p *WritePipeline) run() {
 
 		case ev, ok := <-p.sniffer.Output():
 			if !ok {
-				/*
-					The sniffer has finished processing all dispatched
-					writes.
-				*/
-				return
+				snifferOutputOpen = false
+				continue
 			}
 
 			p.writer.SubmitWrite(ev)
 
 			p.observed <- ev
 
-			dispatchedSeq = ev.Event.Seq
+			classifiedSeq = ev.Event.Seq
+
+			flushBarriers()
 
 		case req := <-p.barriers:
+			pendingBarriers = append(
+				pendingBarriers,
+				req,
+			)
 
-			handleBarrier(req)
+			flushBarriers()
 		}
 	}
 
-	/*
-		All normal writes have been dispatched.
+	if !snifferInputClosed {
+		close(
+			p.sniffer.Input(),
+		)
+	}
 
-		If writes remained in the reorder map, something violated the
-		FUSE submission sequence. Don't silently pretend everything
-		is okay.
-	*/
 	if len(pending) != 0 {
 		log.Printf(
 			"write pipeline stopped with %d pending out-of-order writes",
@@ -335,36 +285,24 @@ func (p *WritePipeline) run() {
 		)
 	}
 
-	if !snifferClosed {
-		close(
-			p.sniffer.Input(),
+	/*
+		Normally this is empty because Flush/Fsync barriers are
+		fulfilled before shutdown. Do not leave callers blocked if
+		the pipeline terminates unexpectedly.
+	*/
+	for _, req := range pendingBarriers {
+		req.Done <- errors.New(
+			"write pipeline closed before barrier target was classified",
 		)
+
+		close(req.Done)
 	}
 
 	/*
-		Normal writer commands are now finished.
+		All ObservedWrite values have now been emitted.
 
-		The punch-forwarder owns the writer's punch input separately.
+		The writer may still be physically draining its own queue,
+		which is why writer.Wait() remains a separate shutdown step.
 	*/
 	p.writer.CloseInput()
-}
-
-func (p *WritePipeline) runPunches() {
-	defer p.wg.Done()
-
-	/*
-		This goroutine is deliberately allowed to block on
-		writer.SubmitPunch().
-
-		It is isolated from the normal write pipeline, so a slow
-		eMMC punch cannot block WriteEvent dispatch.
-	*/
-	for req := range p.punches {
-		p.writer.SubmitPunch(req)
-	}
-
-	/*
-		No more punches can be generated after this point.
-	*/
-	p.writer.ClosePunchInput()
 }

@@ -5,70 +5,17 @@ import (
 	"sync"
 )
 
-const captureHistoryCapacity = 65536
-
-type CaptureJournal struct {
-	items [captureHistoryCapacity]CaptureRange
-
-	head  int
-	count int
-}
-
-func (j *CaptureJournal) Add(
-	c CaptureRange,
-) {
-	j.items[j.head] = c
-
-	j.head =
-		(j.head + 1) %
-			len(j.items)
-
-	if j.count <
-		len(j.items) {
-		j.count++
-	}
-}
-
-func (j *CaptureJournal) ForOverlap(
-	start,
-	end uint64,
-	fn func(CaptureRange),
-) {
-	if end <= start ||
-		j.count == 0 {
-		return
-	}
-
-	first :=
-		(j.head -
-			j.count +
-			len(j.items)) %
-			len(j.items)
-
-	for i := 0; i < j.count; i++ {
-		idx :=
-			(first + i) %
-				len(j.items)
-
-		c := j.items[idx]
-
-		if c.End <= start ||
-			c.Start >= end {
-			continue
-		}
-
-		fn(c)
-	}
+type PendingTSJournal struct {
+	items []PendingTSWrite
 }
 
 type Reconciler struct {
 	in <-chan ObservedWrite
 
 	ntfs *NTFS
+	shm  *SHMDisk
 
-	pipeline *WritePipeline
-
-	captures CaptureJournal
+	pending PendingTSJournal
 
 	wg sync.WaitGroup
 }
@@ -76,14 +23,22 @@ type Reconciler struct {
 func NewReconciler(
 	in <-chan ObservedWrite,
 	ntfs *NTFS,
-	pipeline *WritePipeline,
+	shm *SHMDisk,
 ) *Reconciler {
 	return &Reconciler{
 		in: in,
 
 		ntfs: ntfs,
 
-		pipeline: pipeline,
+		shm: shm,
+
+		pending: PendingTSJournal{
+			items: make(
+				[]PendingTSWrite,
+				0,
+				65536,
+			),
+		},
 	}
 }
 
@@ -102,124 +57,152 @@ func (r *Reconciler) run() {
 
 	for ev := range r.in {
 		write := ev.Event
-		/*
-			Remember every MPEG-TS capture.
-
-			If NTFS already knows this physical range, it can be
-			punched immediately.
-
-			Otherwise it remains in the journal until an MFT update
-			reveals the corresponding file-data range.
-		*/
-		for _, capture := range ev.Captures {
-			r.captures.Add(capture)
-			r.reconcileCapture(capture)
-		}
-
-		if !write.TouchesMFT {
-			continue
-		}
 
 		/*
-			Every MFT write is a reconciliation point.
+			An MFT write is a reconciliation point.
 
-			ObserveMFTWrite() refreshes the NTFS state using the
-			acknowledged SHM contents.
-
-			It returns only physical data ranges which were not
-			already known. Those are the only ranges which need
-			to be matched against historical captures.
+			NTFS reads through SHM, so ObserveMFTWrite() sees the
+			acknowledged MFT bytes even when the physical writer has
+			not persisted them yet.
 		*/
-		newRanges := r.ntfs.ObserveMFTWrite(
-			write.Offset,
-			write.Offset+
-				uint64(len(write.Data)),
-		)
+		if write.TouchesMFT {
+			newRanges := r.ntfs.ObserveMFTWrite(
+				write.Offset,
+				write.Offset+
+					uint64(len(write.Data)),
+			)
 
-		for _, dataRange := range newRanges {
-			r.captures.ForOverlap(
-				dataRange.Start,
-				dataRange.End,
-				func(c CaptureRange) {
-					start := maxU64(
-						c.Start,
+			if verbLog {
+				for _, dataRange := range newRanges {
+					log.Printf(
+						"NTFS new data range phys=[%d,%d)",
 						dataRange.Start,
-					)
-
-					end := minU64(
-						c.End,
 						dataRange.End,
 					)
+				}
+			}
+		}
 
-					if start >= end {
-						return
-					}
+		/*
+			MPEG-TS is never persisted by Writer.
 
-					r.submitPunch(
-						c.Seq,
-						start,
-						end,
-					)
+			Keep the exact SHM generation alive until NTFS confirms
+			that the physical write belongs to a normal file DATA
+			extent.
+		*/
+		if ev.MPEGTS {
+			r.pending.items = append(
+				r.pending.items,
+				PendingTSWrite{
+					Seq: write.Seq,
+
+					Start: write.Offset,
+
+					End: write.Offset +
+						uint64(len(write.Data)),
+
+					Staged: write.Staged,
 				},
 			)
+
+			if verbLog {
+				log.Printf(
+					"pending MPEG-TS seq=%d phys=[%d,%d)",
+					write.Seq,
+					write.Offset,
+					write.Offset+
+						uint64(len(write.Data)),
+				)
+			}
 		}
+
+		r.reconcilePending()
 	}
 }
 
-func (r *Reconciler) reconcileCapture(
-	capture CaptureRange,
-) {
-	for _, dataRange := range r.ntfs.DataRanges() {
-		if dataRange.End <= capture.Start ||
-			dataRange.Start >= capture.End {
-			continue
-		}
-
-		start := maxU64(
-			capture.Start,
-			dataRange.Start,
-		)
-
-		end := minU64(
-			capture.End,
-			dataRange.End,
-		)
-
-		if start >= end {
-			continue
-		}
-
-		r.submitPunch(
-			capture.Seq,
-			start,
-			end,
-		)
-	}
-}
-
-func (r *Reconciler) submitPunch(
-	seq,
-	start,
-	end uint64,
-) {
-	if start >= end {
+func (r *Reconciler) reconcilePending() {
+	if len(r.pending.items) == 0 {
 		return
 	}
 
-	ok := r.pipeline.SubmitPunch(
-		PunchRequest{
-			CaptureSeq: seq,
-			Start:      start,
-			End:        end,
-		},
-	)
+	dataRanges := r.ntfs.DataRanges()
 
-	if !ok && verbLog {
-		log.Printf(
-			"punch deferred captureSeq=%d phys=[%d,%d)",
-			seq,
-			start,
-			end,
-		)
+	if len(dataRanges) == 0 {
+		return
 	}
+
+	/*
+		Keep only entries which still need to be retained in SHM.
+	*/
+	remaining := r.pending.items[:0]
+
+	for _, pending := range r.pending.items {
+		if !r.isFullyCovered(
+			pending.Start,
+			pending.End,
+			dataRanges,
+		) {
+			remaining = append(
+				remaining,
+				pending,
+			)
+
+			continue
+		}
+
+		if err := r.shm.ReleaseIfCurrent(
+			[]ShmExtent{
+				pending.Staged,
+			},
+		); err != nil {
+			log.Printf(
+				"SHM release TS seq=%d phys=[%d,%d): %v",
+				pending.Seq,
+				pending.Start,
+				pending.End,
+				err,
+			)
+
+			remaining = append(
+				remaining,
+				pending,
+			)
+
+			continue
+		}
+
+		if verbLog {
+			log.Printf(
+				"released MPEG-TS SHM seq=%d phys=[%d,%d)",
+				pending.Seq,
+				pending.Start,
+				pending.End,
+			)
+		}
+	}
+
+	r.pending.items = remaining
+}
+
+func (r *Reconciler) isFullyCovered(
+	start,
+	end uint64,
+	ranges []ByteRange,
+) bool {
+	if end <= start {
+		return false
+	}
+
+	for _, dataRange := range ranges {
+		if dataRange.Start <= start &&
+			dataRange.End >= end {
+			return true
+		}
+
+		if dataRange.Start > start {
+			break
+		}
+	}
+
+	return false
 }
