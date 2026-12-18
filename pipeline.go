@@ -1,8 +1,8 @@
 package main
 
 import (
+	"context"
 	"errors"
-	"log"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -28,12 +28,8 @@ type WritePipeline struct {
 	writer  *Writer
 	sniffer *Sniffer
 
-	closing atomic.Bool
-
-	/*
-		Only used for fallback senders created when writes is full.
-	*/
-	submitWG sync.WaitGroup
+	closing  atomic.Bool
+	submitMu sync.RWMutex // excludes SubmitWrite from CloseWrites
 
 	wg sync.WaitGroup
 }
@@ -74,62 +70,49 @@ func (p *WritePipeline) Observed() <-chan ObservedWrite {
 	return p.observed
 }
 
-func (p *WritePipeline) SubmitWrite(
-	ev WriteEvent,
-) error {
+func (p *WritePipeline) SubmitWrite(ev WriteEvent) error {
+	p.submitMu.RLock()
+	defer p.submitMu.RUnlock()
 	if p.closing.Load() {
 		return syscall.EIO
 	}
 
-	select {
-	case p.writes <- ev:
-		return nil
-
-	default:
-	}
-
-	/*
-		The FUSE Write() MUST NOT wait for the pipeline.
-
-		Move the blocking send to another goroutine.
-	*/
-	p.submitWG.Add(1)
-
-	go func() {
-		defer p.submitWG.Done()
-
-		p.writes <- ev
-	}()
-
+	// Bounded backpressure is preferable to unbounded goroutines retaining
+	// arbitrary write buffers. FUSE writes are serialized by DiskNode.
+	p.writes <- ev
 	return nil
 }
 
-func (p *WritePipeline) Sync(
-	targetSeq uint64,
-) error {
-	/*
-		Ensure every fallback Write() sender has entered p.writes.
-	*/
-	p.submitWG.Wait()
-
-	done := make(chan error, 1)
-
-	p.barriers <- barrierRequest{
-		TargetSeq: targetSeq,
-		Done:      done,
+func (p *WritePipeline) Sync(ctx context.Context, targetSeq uint64) error {
+	p.submitMu.RLock()
+	defer p.submitMu.RUnlock()
+	if p.closing.Load() {
+		return syscall.EIO
 	}
 
-	return <-done
+	done := make(chan error, 1)
+	select {
+	case p.barriers <- barrierRequest{TargetSeq: targetSeq, Done: done}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		// The buffered Done channel lets the pipeline complete the barrier
+		// later without retaining a blocked waiter goroutine.
+		return ctx.Err()
+	}
 }
 
 func (p *WritePipeline) CloseWrites() {
-	/*
-		Call only after FUSE has been unmounted.
-	*/
-	p.closing.Store(true)
-
-	p.submitWG.Wait()
-
+	// Call only after FUSE unmount. Wait for active senders before closing.
+	p.submitMu.Lock()
+	defer p.submitMu.Unlock()
+	if p.closing.Swap(true) {
+		return
+	}
 	close(p.writes)
 }
 
@@ -141,168 +124,89 @@ func (p *WritePipeline) run() {
 	defer p.wg.Done()
 	defer close(p.observed)
 
-	pending := make(
-		map[uint64]WriteEvent,
-	)
-
-	pendingBarriers := make(
-		[]barrierRequest,
-		0,
-		pipelineBarrierDepth,
-	)
-
-	var nextSeq uint64 = 1
-	var classifiedSeq uint64
-
+	dispatchQ := make([]WriteEvent, 0, pipelineWriteDepth)
+	writesCh := (<-chan WriteEvent)(p.writes)
 	writesOpen := true
 	snifferOutputOpen := true
 	snifferInputClosed := false
+	var dispatchedSeq uint64
+	pendingBarriers := make([]barrierRequest, 0, pipelineBarrierDepth)
 
-	/*
-		Send all consecutive writes to the sniffer.
-	*/
-	dispatchWrite := func(ev WriteEvent) {
-		p.sniffer.Input() <- ev
-	}
-
-	acceptWrite := func(ev WriteEvent) {
-		if ev.Seq < nextSeq {
-			return
-		}
-
-		if ev.Seq > nextSeq {
-			pending[ev.Seq] = ev
-			return
-		}
-
-		for {
-			dispatchWrite(ev)
-
-			nextSeq++
-
-			next, ok := pending[nextSeq]
-			if !ok {
-				return
-			}
-
-			delete(
-				pending,
-				nextSeq,
-			)
-
-			ev = next
-		}
-	}
-
-	/*
-		Submit barriers once every write up to their target sequence
-		has been classified and forwarded to Writer.
-	*/
 	flushBarriers := func() {
 		for i := 0; i < len(pendingBarriers); {
 			req := pendingBarriers[i]
-
-			if classifiedSeq < req.TargetSeq {
+			if dispatchedSeq < req.TargetSeq {
 				i++
 				continue
 			}
-
-			p.writer.SubmitBarrier(
-				req.Done,
-			)
-
-			copy(
-				pendingBarriers[i:],
-				pendingBarriers[i+1:],
-			)
-
-			pendingBarriers =
-				pendingBarriers[:len(pendingBarriers)-1]
+			// The fence is inserted before any later queued writes.
+			marker := WriteEvent{Barrier: req.Done}
+			dispatchQ = append(dispatchQ, WriteEvent{})
+			copy(dispatchQ[1:], dispatchQ[:len(dispatchQ)-1])
+			dispatchQ[0] = marker
+			copy(pendingBarriers[i:], pendingBarriers[i+1:])
+			pendingBarriers = pendingBarriers[:len(pendingBarriers)-1]
 		}
 	}
 
-	for writesOpen ||
-		snifferOutputOpen {
-
-		/*
-			Once FUSE writes are closed, close the sniffer input.
-			The sniffer will then drain all dispatched writes and
-			close its output.
-		*/
-		if !writesOpen &&
-			!snifferInputClosed {
-
-			close(
-				p.sniffer.Input(),
-			)
-
+	for writesOpen || snifferOutputOpen || len(dispatchQ) != 0 {
+		if !writesOpen && len(dispatchQ) == 0 && !snifferInputClosed {
+			close(p.sniffer.Input())
 			snifferInputClosed = true
 		}
 
+		var sendCh chan<- WriteEvent
+		var sendEv WriteEvent
+		if len(dispatchQ) != 0 && !snifferInputClosed {
+			sendCh = p.sniffer.Input()
+			sendEv = dispatchQ[0]
+		}
+		var outputCh <-chan ObservedWrite
+		if snifferOutputOpen {
+			outputCh = p.sniffer.Output()
+		}
+		var inputCh <-chan WriteEvent
+		if writesOpen && len(dispatchQ) < pipelineWriteDepth {
+			inputCh = writesCh
+		}
+
 		select {
-		case ev, ok := <-p.writes:
+		case ev, ok := <-inputCh:
 			if !ok {
 				writesOpen = false
+				writesCh = nil
 				continue
 			}
+			dispatchQ = append(dispatchQ, ev)
 
-			acceptWrite(ev)
+		case sendCh <- sendEv:
+			dispatchQ[0] = WriteEvent{}
+			dispatchQ = dispatchQ[1:]
+			if sendEv.Barrier == nil {
+				dispatchedSeq = sendEv.Seq
+				flushBarriers()
+			}
 
-		case ev, ok := <-p.sniffer.Output():
+		case ev, ok := <-outputCh:
 			if !ok {
 				snifferOutputOpen = false
 				continue
 			}
-
+			if ev.Barrier != nil {
+				p.writer.SubmitBarrier(ev.Barrier)
+				continue
+			}
 			p.writer.SubmitWrite(ev)
-
 			p.observed <- ev
 
-			classifiedSeq = ev.Event.Seq
-
-			flushBarriers()
-
 		case req := <-p.barriers:
-			pendingBarriers = append(
-				pendingBarriers,
-				req,
-			)
-
+			pendingBarriers = append(pendingBarriers, req)
 			flushBarriers()
 		}
 	}
 
-	if !snifferInputClosed {
-		close(
-			p.sniffer.Input(),
-		)
-	}
-
-	if len(pending) != 0 {
-		log.Printf(
-			"write pipeline stopped with %d pending out-of-order writes",
-			len(pending),
-		)
-	}
-
-	/*
-		Normally this is empty because Flush/Fsync barriers are
-		fulfilled before shutdown. Do not leave callers blocked if
-		the pipeline terminates unexpectedly.
-	*/
 	for _, req := range pendingBarriers {
-		req.Done <- errors.New(
-			"write pipeline closed before barrier target was classified",
-		)
-
-		close(req.Done)
+		req.Done <- errors.New("write pipeline closed before barrier target was dispatched")
 	}
-
-	/*
-		All ObservedWrite values have now been emitted.
-
-		The writer may still be physically draining its own queue,
-		which is why writer.Wait() remains a separate shutdown step.
-	*/
 	p.writer.CloseInput()
 }

@@ -6,7 +6,8 @@ type ByteRange struct {
 }
 
 type WriteEvent struct {
-	Seq uint64
+	Barrier chan error // non-nil for an ordered sniffer barrier
+	Seq     uint64
 
 	Offset uint64
 	Data   []byte
@@ -26,8 +27,9 @@ type WriteEvent struct {
 }
 
 type ObservedWrite struct {
-	Event  WriteEvent
-	MPEGTS bool
+	Event   WriteEvent
+	MPEGTS  bool
+	Barrier chan error
 }
 
 type PendingTSWrite struct {

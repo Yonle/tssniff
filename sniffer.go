@@ -15,33 +15,20 @@ type Sniffer struct {
 	hub *Hub
 
 	scanner *TSScanner
-
-	wg sync.WaitGroup
+	wg      sync.WaitGroup
 }
 
-func NewSniffer(
-	hub *Hub,
-) *Sniffer {
+func NewSniffer(hub *Hub) *Sniffer {
 	return &Sniffer{
-		in: make(
-			chan WriteEvent,
-			snifferQueueDepth,
-		),
-
-		out: make(
-			chan ObservedWrite,
-			snifferQueueDepth,
-		),
-
-		hub: hub,
-
+		in:      make(chan WriteEvent, snifferQueueDepth),
+		out:     make(chan ObservedWrite, snifferQueueDepth),
+		hub:     hub,
 		scanner: NewTSScanner(),
 	}
 }
 
 func (s *Sniffer) Start() {
 	s.wg.Add(1)
-
 	go s.run()
 }
 
@@ -62,6 +49,16 @@ func (s *Sniffer) run() {
 	defer close(s.out)
 
 	for ev := range s.in {
+		/*
+			The barrier is an ordering marker introduced by the newer
+			pipeline. It must pass through unchanged: a filesystem Flush/Fsync
+			is not an MPEG-TS boundary and must not modify scanner state.
+		*/
+		if ev.Barrier != nil {
+			s.out <- ObservedWrite{Barrier: ev.Barrier}
+			continue
+		}
+
 		chunks, isMPEGTS := s.scanner.Feed(
 			ev.Offset,
 			ev.Data,

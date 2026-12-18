@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"sync"
 	"sync/atomic"
 	"syscall"
 
@@ -32,6 +33,8 @@ func (d *DiskFS) Getattr(
 
 type DiskNode struct {
 	fs.Inode
+
+	writeMu sync.Mutex // orders SHM generations, sequence numbers, and submissions
 
 	imgFile *os.File
 
@@ -145,120 +148,62 @@ func (d *DiskNode) Write(
 	data []byte,
 	off int64,
 ) (n uint32, errno syscall.Errno) {
-	/*
-		Nothing downstream is allowed to turn this request into
-		a long synchronous operation.
-	*/
+	var staged ShmExtent
+	stagedValid := false
+	committedToPipeline := false
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf(
-				"panic in Write off=%d len=%d: %v",
-				off,
-				len(data),
-				r,
-			)
-
+			if stagedValid && !committedToPipeline {
+				_ = d.shm.ReleaseIfCurrent([]ShmExtent{staged})
+			}
+			log.Printf("panic in Write off=%d len=%d: %v", off, len(data), r)
 			n = 0
 			errno = syscall.EIO
 		}
 	}()
 
 	if off < 0 {
-		return 0,
-			syscall.EINVAL
+		return 0, syscall.EINVAL
 	}
-
 	if len(data) == 0 {
 		return 0, 0
 	}
-
 	start := uint64(off)
-
-	if uint64(len(data)) >
-		^uint64(0)-start {
-		return 0,
-			syscall.EFBIG
+	if uint64(len(data)) > ^uint64(0)-start {
+		return 0, syscall.EFBIG
 	}
+	end := start + uint64(len(data))
 
-	end :=
-		start +
-			uint64(len(data))
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 
-	/*
-		SHM is the only synchronous storage operation.
-
-		The STB must see its bytes immediately through FUSE Read().
-	*/
-	staged, err := d.shm.StageWrite(
-		data,
-		start,
-	)
+	var err error
+	staged, err = d.shm.StageWrite(data, start)
 	if err != nil {
-		log.Printf(
-			"SHM stage failed off=%d len=%d: %v",
-			start,
-			len(data),
-			err,
-		)
-
-		return 0,
-			syscall.EIO
+		log.Printf("SHM stage failed off=%d len=%d: %v", start, len(data), err)
+		return 0, syscall.EIO
 	}
+	stagedValid = true
 
-	if end >
-		d.size.Load() {
+	if end > d.size.Load() {
 		d.size.Store(end)
 	}
-
 	seq := d.seq.Add(1)
-
-	/*
-		One immutable copy is shared by the writer and sniffer.
-
-		The FUSE-provided buffer cannot be retained after this method
-		returns.
-	*/
-	owned := append(
-		[]byte(nil),
-		data...,
-	)
-
-	touchesMFT := d.ntfs.TouchesMFT(
-		start,
-		end,
-	)
-
+	owned := append([]byte(nil), data...)
 	ev := WriteEvent{
-		Seq: seq,
-
-		Offset: start,
-		Data:   owned,
-
-		Staged: staged,
-
-		TouchesMFT: touchesMFT,
+		Seq: seq, Offset: start, Data: owned, Staged: staged,
+		TouchesMFT: d.ntfs.TouchesMFT(start, end),
 	}
 
-	/*
-		Crucially:
-
-		    SubmitWrite() is non-blocking.
-
-		If the pipeline is full, another goroutine performs the channel
-		send instead. This FUSE goroutine never waits for it.
-	*/
-	if err := d.pipeline.SubmitWrite(
-		ev,
-	); err != nil {
-		log.Printf(
-			"write pipeline rejected seq=%d: %v",
-			seq,
-			err,
-		)
-
+	// SubmitWrite is bounded and may apply backpressure; it never creates
+	// an overflow goroutine. The write lock preserves sequence order.
+	if err := d.pipeline.SubmitWrite(ev); err != nil {
+		log.Printf("write pipeline rejected seq=%d: %v", seq, err)
+		_ = d.shm.ReleaseIfCurrent([]ShmExtent{staged})
+		stagedValid = false
 		return 0, toErrno(err)
 	}
-
+	committedToPipeline = true
 	return uint32(len(data)), 0
 }
 
@@ -277,26 +222,15 @@ func (d *DiskNode) Fsync(
 	return d.syncWriter(ctx)
 }
 
-func (d *DiskNode) syncWriter(
-	ctx context.Context,
-) syscall.Errno {
-	target := d.seq.Load()
-
-	done := make(chan error, 1)
-
-	go func() {
-		err := d.pipeline.Sync(target)
-
-		done <- err
-	}()
-
-	select {
-	case err := <-done:
-		return toErrno(err)
-
-	case <-ctx.Done():
+func (d *DiskNode) syncWriter(ctx context.Context) syscall.Errno {
+	// Snapshot the sequence only after every preceding Write has entered FIFO.
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+	err := d.pipeline.Sync(ctx, d.seq.Load())
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return syscall.EINTR
 	}
+	return toErrno(err)
 }
 
 func mountDiskFS(
