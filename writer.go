@@ -97,16 +97,9 @@ func (w *Writer) processCommand(cmd writerCommand) {
 	case writerWrite:
 		w.processWrite(cmd.write)
 	case writerBarrier:
-		syncErr := w.disk.Sync()
-		barrierErr := w.stickyErr
-		if syncErr != nil {
-			if barrierErr != nil {
-				log.Printf("backing Sync also failed after an earlier write error: %v", syncErr)
-			} else {
-				barrierErr = syncErr
-			}
-		}
-		cmd.barrier <- barrierErr
+		err := w.disk.Sync()
+
+		cmd.barrier <- err
 		close(cmd.barrier)
 	}
 }
