@@ -374,16 +374,18 @@ func shutdown(
 	/*
 		8. Final backing-file flush.
 	*/
-	_ = osSyncBacking(writer)
+	if err := osSyncBacking(writer); err != nil {
+		log.Printf("backing image finalization: %v", err)
+	}
 
 	/*
 		9. Stop HTTP after no more TS will be generated.
 	*/
 	ctx,
 		cancel := context.WithTimeout(
-			context.Background(),
-			2*time.Second,
-		)
+		context.Background(),
+		2*time.Second,
+	)
 
 	_ = httpServer.Shutdown(ctx)
 
@@ -410,5 +412,8 @@ func osSyncBacking(
 		return nil
 	}
 
-	return writer.disk.Sync()
+	if err := writer.disk.Sync(); err != nil {
+		return err
+	}
+	return writer.Err()
 }

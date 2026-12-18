@@ -26,7 +26,8 @@ type Writer struct {
 	disk *os.File
 	shm  *SHMDisk
 
-	in chan writerCommand
+	in        chan writerCommand
+	stickyErr error // owned exclusively by run goroutine
 
 	wg sync.WaitGroup
 }
@@ -78,6 +79,11 @@ func (w *Writer) Wait() {
 	w.wg.Wait()
 }
 
+// Err is safe to call after Wait has returned.
+func (w *Writer) Err() error {
+	return w.stickyErr
+}
+
 func (w *Writer) run() {
 	defer w.wg.Done()
 
@@ -86,76 +92,36 @@ func (w *Writer) run() {
 	}
 }
 
-func (w *Writer) processCommand(
-	cmd writerCommand,
-) {
+func (w *Writer) processCommand(cmd writerCommand) {
 	switch cmd.kind {
 	case writerWrite:
-		w.processWrite(
-			cmd.write,
-		)
-
+		w.processWrite(cmd.write)
 	case writerBarrier:
-		err := w.disk.Sync()
-
-		cmd.barrier <- err
+		syncErr := w.disk.Sync()
+		barrierErr := w.stickyErr
+		if syncErr != nil {
+			if barrierErr != nil {
+				log.Printf("backing Sync also failed after an earlier write error: %v", syncErr)
+			} else {
+				barrierErr = syncErr
+			}
+		}
+		cmd.barrier <- barrierErr
 		close(cmd.barrier)
 	}
 }
 
-func (w *Writer) processWrite(
-	ev ObservedWrite,
-) {
+func (w *Writer) processWrite(ev ObservedWrite) {
 	write := ev.Event
-
 	if ev.MPEGTS {
-		/*
-			MPEG-TS is intentionally NOT materialized in the
-			sparse backing image.
-
-			The SHM generation remains alive until the reconciler
-			knows that this write belongs to an NTFS file extent.
-		*/
+		// Intentional capture-only discard. Do not turn this into a host I/O
+		// error: tssniff captures the stream and deliberately does not store it.
 		return
 	}
-
-	n, err := w.disk.WriteAt(
-		write.Data,
-		int64(write.Offset),
-	)
-	if err != nil {
-		log.Printf(
-			"physical write failed seq=%d off=%d len=%d: %v",
-			write.Seq,
-			write.Offset,
-			len(write.Data),
-			err,
-		)
-
-		return
-	}
-
-	if n != len(write.Data) {
-		log.Printf(
-			"short physical write seq=%d off=%d n=%d want=%d",
-			write.Seq,
-			write.Offset,
-			n,
-			len(write.Data),
-		)
-
-		return
-	}
-
-	if err := w.shm.ReleaseIfCurrent(
-		[]ShmExtent{
-			write.Staged,
-		},
-	); err != nil {
-		log.Printf(
-			"SHM release seq=%d: %v",
-			write.Seq,
-			err,
-		)
+	if err := w.shm.PersistWrite(w.disk, write.Data, int64(write.Offset), write.Staged); err != nil {
+		if w.stickyErr == nil {
+			w.stickyErr = err
+		}
+		log.Printf("physical write failed seq=%d off=%d len=%d: %v", write.Seq, write.Offset, len(write.Data), err)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"sort"
 	"sync"
@@ -155,160 +156,129 @@ func (s *SHMDisk) StageWrite(
 	return extent, nil
 }
 
-func (s *SHMDisk) ReadAt(
-	dst []byte,
-	off int64,
-) (int, error) {
+func (s *SHMDisk) ReadAt(dst []byte, off int64) (int, error) {
 	if off < 0 {
-		return 0,
-			ErrSHMInvalidRange
+		return 0, ErrSHMInvalidRange
 	}
-
 	if len(dst) == 0 {
 		return 0, nil
 	}
-
 	start := uint64(off)
-
-	if start >= s.size ||
-		uint64(len(dst)) > s.size-start {
-		return 0,
-			ErrSHMOutsideVolume
+	if start >= s.size || uint64(len(dst)) > s.size-start {
+		return 0, ErrSHMOutsideVolume
 	}
 
-	/*
-		Start from the physical image.
-	*/
-	n, baseErr := s.base.ReadAt(
-		dst,
-		off,
-	)
+	// Serialize base reads with PersistWrite and overlay retirement.
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return 0, ErrSHMClosed
+	}
 
+	n, baseErr := s.base.ReadAt(dst, off)
 	if n < len(dst) {
 		clear(dst[n:])
 	}
-
-	if baseErr != nil &&
-		baseErr != io.EOF {
+	if baseErr != nil && baseErr != io.EOF {
 		return 0, baseErr
 	}
 
-	reqEnd :=
-		start +
-			uint64(len(dst))
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if s.closed {
-		return len(dst), nil
-	}
-
+	reqEnd := start + uint64(len(dst))
 	for _, e := range s.extents {
 		if e.End <= start {
 			continue
 		}
-
 		if e.Start >= reqEnd {
 			break
 		}
-
-		a := maxU64(
-			start,
-			e.Start,
-		)
-
-		b := minU64(
-			reqEnd,
-			e.End,
-		)
-
+		a := maxU64(start, e.Start)
+		b := minU64(reqEnd, e.End)
 		if a >= b {
 			continue
 		}
-
-		dstOff :=
-			a - start
-
-		nread,
-			err := s.file.ReadAt(
-			dst[int(dstOff):int(dstOff+(b-a))],
-			int64(a),
-		)
-
-		if err != nil &&
-			err != io.EOF {
+		dstOff := a - start
+		nread, err := s.file.ReadAt(dst[int(dstOff):int(dstOff+(b-a))], int64(a))
+		if err != nil && err != io.EOF {
 			return 0, err
 		}
-
 		if nread != int(b-a) {
-			return 0,
-				io.ErrUnexpectedEOF
+			return 0, io.ErrUnexpectedEOF
 		}
 	}
-
 	return len(dst), nil
 }
 
-func (s *SHMDisk) ReleaseIfCurrent(
-	planned []ShmExtent,
-) error {
+func (s *SHMDisk) ReleaseIfCurrent(planned []ShmExtent) error {
 	if len(planned) == 0 {
 		return nil
 	}
-
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrSHMClosed
+	}
 	var firstErr error
-
-	for _, p := range planned {
-		if p.End <= p.Start {
+	for _, want := range planned {
+		if want.End <= want.Start {
 			continue
 		}
-
-		s.mu.Lock()
-
-		if s.closed {
-			s.mu.Unlock()
-
-			if firstErr == nil {
-				firstErr = ErrSHMClosed
-			}
-
-			continue
-		}
-
-		/*
-			The exact generation must still own this range.
-
-			If a newer write replaced it, leave the newer overlay
-			untouched.
-		*/
-		if !s.coversGenerationLocked(p) {
-			s.mu.Unlock()
-			continue
-		}
-
-		err := s.punchLocked(
-			p.Start,
-			p.End-p.Start,
-		)
-
-		if err == nil {
-			s.removeRangeGenerationLocked(
-				p.Start,
-				p.End,
-				p.Gen,
-			)
-		}
-
-		s.mu.Unlock()
-
-		if err != nil &&
-			firstErr == nil {
+		if err := s.releaseMatchingLocked(want); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-
 	return firstErr
+}
+
+func (s *SHMDisk) releaseMatchingLocked(want ShmExtent) error {
+	var matches []ShmExtent
+	for _, e := range s.extents {
+		if e.Gen != want.Gen || e.End <= want.Start || e.Start >= want.End {
+			continue
+		}
+		a := maxU64(e.Start, want.Start)
+		b := minU64(e.End, want.End)
+		if b > a {
+			matches = append(matches, ShmExtent{Start: a, End: b, Gen: want.Gen})
+		}
+	}
+
+	var firstErr error
+	for _, part := range matches {
+		if err := s.punchLocked(part.Start, part.End-part.Start); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		s.removeRangeGenerationLocked(part.Start, part.End, part.Gen)
+	}
+	return firstErr
+}
+
+// PersistWrite makes backing-file commit and overlay retirement atomic with
+// respect to SHMDisk.ReadAt. TS-classified writes never call this method.
+func (s *SHMDisk) PersistWrite(base *os.File, data []byte, off int64, staged ShmExtent) error {
+	if off < 0 || uint64(off) != staged.Start || staged.End < staged.Start || uint64(len(data)) != staged.End-staged.Start {
+		return ErrSHMInvalidRange
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrSHMClosed
+	}
+	n, err := base.WriteAt(data, off)
+	if err != nil {
+		return err
+	}
+	if n != len(data) {
+		return io.ErrShortWrite
+	}
+	// Cleanup failure does not invalidate the successful backing write; the
+	// overlay remains visible and is logged rather than reported to the host.
+	if err := s.releaseMatchingLocked(staged); err != nil {
+		log.Printf("SHM overlay cleanup after persisted write off=%d len=%d: %v", off, len(data), err)
+	}
+	return nil
 }
 
 func (s *SHMDisk) coversGenerationLocked(
