@@ -65,11 +65,11 @@ func (r *Reconciler) run() {
 			acknowledged MFT bytes even when the physical writer has
 			not persisted them yet.
 		*/
-		if write.TouchesMFT {
+		writeEnd := write.Offset + uint64(len(write.Data))
+		if write.TouchesMFT || r.ntfs.TouchesMFT(write.Offset, writeEnd) {
 			newRanges := r.ntfs.ObserveMFTWrite(
 				write.Offset,
-				write.Offset+
-					uint64(len(write.Data)),
+				writeEnd,
 			)
 
 			if verbLog {
@@ -124,85 +124,57 @@ func (r *Reconciler) reconcilePending() {
 	if len(r.pending.items) == 0 {
 		return
 	}
-
 	dataRanges := r.ntfs.DataRanges()
-
 	if len(dataRanges) == 0 {
 		return
 	}
 
-	/*
-		Keep only entries which still need to be retained in SHM.
-	*/
-	remaining := r.pending.items[:0]
-
+	remaining := make([]PendingTSWrite, 0, len(r.pending.items))
 	for _, pending := range r.pending.items {
-		if !r.isFullyCovered(
-			pending.Start,
-			pending.End,
-			dataRanges,
-		) {
-			remaining = append(
-				remaining,
-				pending,
-			)
-
-			continue
+		cursor := pending.Start
+		for _, dataRange := range dataRanges {
+			if dataRange.End <= cursor {
+				continue
+			}
+			if dataRange.Start >= pending.End {
+				break
+			}
+			if dataRange.Start > cursor {
+				gapEnd := minU64(dataRange.Start, pending.End)
+				if gapEnd > cursor {
+					remaining = append(remaining, pendingPart(pending, cursor, gapEnd))
+					cursor = gapEnd
+				}
+			}
+			if cursor >= pending.End {
+				break
+			}
+			a := maxU64(cursor, dataRange.Start)
+			b := minU64(pending.End, dataRange.End)
+			if b <= a {
+				continue
+			}
+			part := pendingPart(pending, a, b)
+			if err := r.shm.ReleaseIfCurrent([]ShmExtent{part.Staged}); err != nil {
+				log.Printf("SHM release TS seq=%d phys=[%d,%d): %v", part.Seq, part.Start, part.End, err)
+				remaining = append(remaining, part)
+			}
+			cursor = b
+			if cursor >= pending.End {
+				break
+			}
 		}
-
-		if err := r.shm.ReleaseIfCurrent(
-			[]ShmExtent{
-				pending.Staged,
-			},
-		); err != nil {
-			log.Printf(
-				"SHM release TS seq=%d phys=[%d,%d): %v",
-				pending.Seq,
-				pending.Start,
-				pending.End,
-				err,
-			)
-
-			remaining = append(
-				remaining,
-				pending,
-			)
-
-			continue
-		}
-
-		if verbLog {
-			log.Printf(
-				"released MPEG-TS SHM seq=%d phys=[%d,%d)",
-				pending.Seq,
-				pending.Start,
-				pending.End,
-			)
+		if cursor < pending.End {
+			remaining = append(remaining, pendingPart(pending, cursor, pending.End))
 		}
 	}
-
 	r.pending.items = remaining
 }
 
-func (r *Reconciler) isFullyCovered(
-	start,
-	end uint64,
-	ranges []ByteRange,
-) bool {
-	if end <= start {
-		return false
-	}
-
-	for _, dataRange := range ranges {
-		if dataRange.Start <= start &&
-			dataRange.End >= end {
-			return true
-		}
-
-		if dataRange.Start > start {
-			break
-		}
-	}
-
-	return false
+func pendingPart(p PendingTSWrite, start, end uint64) PendingTSWrite {
+	p.Start = start
+	p.End = end
+	p.Staged.Start = start
+	p.Staged.End = end
+	return p
 }

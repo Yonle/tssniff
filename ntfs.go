@@ -234,8 +234,8 @@ func (n *NTFS) ObserveMFTWrite(
 				end,
 			)
 
-			for id := range rangeKey(newIDs) {
-				ids[uint64(id)] = struct{}{}
+			for id := range newIDs {
+				ids[id] = struct{}{}
 			}
 
 			if newZero {
@@ -303,26 +303,6 @@ func (n *NTFS) ObserveMFTWrite(
 		n.dataRanges,
 		oldData,
 	)
-}
-
-func rangeKey(
-	m map[uint64]struct{},
-) []uint64 {
-	if len(m) == 0 {
-		return nil
-	}
-
-	out := make(
-		[]uint64,
-		0,
-		len(m),
-	)
-
-	for id := range m {
-		out = append(out, id)
-	}
-
-	return out
 }
 
 func (n *NTFS) readBootSector() error {
