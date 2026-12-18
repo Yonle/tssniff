@@ -35,19 +35,10 @@ type TSChunk struct {
 }
 
 type TSScanner struct {
-	/*
-		Unemitted bytes.
-
-		This normally stays below one packet once detection succeeds,
-		and below the detection window before detection succeeds.
-	*/
 	buffer []byte
 
 	bufferStart uint64
 
-	/*
-		Physical end of the last contiguous write seen by this scanner.
-	*/
 	expected uint64
 
 	haveExpected bool
@@ -134,6 +125,7 @@ func (s *TSScanner) Feed(
 
 		return s.emit(), true
 	}
+
 	/*
 		Not detected yet:
 		a non-contiguous write starts a new candidate.
@@ -187,18 +179,9 @@ func (s *TSScanner) keepTail() {
 	if len(s.buffer) <= tsTailSize {
 		return
 	}
-
-	drop :=
-		len(s.buffer) -
-			tsTailSize
-
-	copy(
-		s.buffer,
-		s.buffer[drop:],
-	)
-
+	drop := len(s.buffer) - tsTailSize
+	copy(s.buffer, s.buffer[drop:])
 	s.buffer = s.buffer[:tsTailSize]
-
 	s.bufferStart += uint64(drop)
 }
 
@@ -208,136 +191,66 @@ func (s *TSScanner) emit() []TSChunk {
 	}
 
 	var out []TSChunk
-
 	for len(s.buffer) >= tsPacketSize {
-		if !validTSPacket(
-			s.buffer,
-		) {
-			idx, ok := findMPEGTS(
-				s.buffer,
-			)
-
+		if !validTSPacket(s.buffer) {
+			idx, ok := findMPEGTS(s.buffer)
 			if !ok {
 				s.keepTail()
 				break
 			}
-
 			if idx > 0 {
-				copy(
-					s.buffer,
-					s.buffer[idx:],
-				)
-
+				copy(s.buffer, s.buffer[idx:])
 				s.buffer = s.buffer[:len(s.buffer)-idx]
-
 				s.bufferStart += uint64(idx)
 			}
-
 			if len(s.buffer) < tsPacketSize {
 				break
 			}
 		}
 
-		packetCount :=
-			len(s.buffer) /
-				tsPacketSize
-
-		if packetCount >
-			maxBroadcastPackets {
+		packetCount := len(s.buffer) / tsPacketSize
+		if packetCount > maxBroadcastPackets {
 			packetCount = maxBroadcastPackets
 		}
-
 		validPackets := 0
-
 		for i := 0; i < packetCount; i++ {
-			off :=
-				i *
-					tsPacketSize
-
-			if !validTSPacket(
-				s.buffer[off:],
-			) {
+			off := i * tsPacketSize
+			if !validTSPacket(s.buffer[off:]) {
 				break
 			}
-
 			validPackets++
 		}
-
 		if validPackets == 0 {
-			/*
-				Resynchronise one byte at a time.
-			*/
 			s.buffer = s.buffer[1:]
-
 			s.bufferStart++
-
 			continue
 		}
 
-		n :=
-			validPackets *
-				tsPacketSize
-
-		payload := append(
-			[]byte(nil),
-			s.buffer[:n]...,
-		)
-
+		n := validPackets * tsPacketSize
+		payload := append([]byte(nil), s.buffer[:n]...)
 		start := s.bufferStart
-
-		end :=
-			start +
-				uint64(n)
-
-		out = append(
-			out,
-			TSChunk{
-				Start: start,
-				End:   end,
-				Data:  payload,
-			},
-		)
-
-		copy(
-			s.buffer,
-			s.buffer[n:],
-		)
-
+		end := start + uint64(n)
+		out = append(out, TSChunk{Start: start, End: end, Data: payload})
+		copy(s.buffer, s.buffer[n:])
 		s.buffer = s.buffer[:len(s.buffer)-n]
-
 		s.bufferStart = end
-
 		if verbLog {
-			log.Printf(
-				"MPEG-TS chunk phys=[%d,%d) packets=%d",
-				start,
-				end,
-				validPackets,
-			)
+			log.Printf("MPEG-TS chunk phys=[%d,%d) packets=%d", start, end, validPackets)
 		}
 	}
-
 	return out
 }
 
-func validTSPacket(
-	data []byte,
-) bool {
+func validTSPacket(data []byte) bool {
 	if len(data) < tsPacketSize {
 		return false
 	}
-
 	if data[0] != tsSyncByte {
 		return false
 	}
-
-	/*
-		Adaptation field control 00 is reserved.
-	*/
 	if data[3]&0x30 == 0 {
 		return false
 	}
-
 	return true
 }
 
